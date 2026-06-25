@@ -1,16 +1,18 @@
-"""Scanner that extracts declared host ports from docker-compose files.
+"""Scanner that extracts published host ports from docker-compose files.
 
-Compose supports two syntaxes for ``ports``:
+The parser accepts the short and long port syntaxes used by Compose:
 
-* Short syntax: ``"[HOST_IP:][HOST_PORT[-HOST_PORT]:]CONTAINER_PORT[-CONTAINER_PORT][/PROTO]"``
-* Long syntax: a mapping with ``target``, ``published``, ``host_ip`` and
-  ``protocol`` keys.
+* ``"8080:80"``                   host 8080 -> container 80
+* ``"127.0.0.1:8080:80"``         bound to a specific interface
+* ``"[::1]:8080:80"``             bound to an IPv6 interface
+* ``"8000-8005:8000-8005"``       port ranges
+* ``"6060:6060/udp"``             explicit protocol
+* ``"${WEB_PORT:-8080}:80"``      variable interpolation
+* ``{target: 80, published: 8080, host_ip: ..., protocol: tcp}``
 
-The previous implementation split short-syntax specs naively on ``:``. That
-broke on IPv6 bind addresses (``[::1]:8080:80``), on ranges where only the
-first port was reported, on ``/udp`` suffixes, which raised ``ValueError``,
-and on container-only ports (``"80"``), which were wrongly reported as host
-ports even though Docker assigns an ephemeral host port for them.
+Specs that do not publish a fixed host port (``"80"``, ``"127.0.0.1::80"``)
+are ignored because Docker picks an ephemeral port that cannot collide with
+anything declared elsewhere.
 """
 
 from __future__ import annotations
@@ -19,171 +21,236 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Optional
 
 import yaml
 
 from portwarden.models import DeclaredPort
-from portwarden.scanners.base import BaseScanner, ScanError
+from portwarden.scanners.base import BaseScanner
 
-__all__ = ["ComposeScanner", "PortBinding", "parse_port_spec", "interpolate"]
+COMPOSE_FILENAMES = (
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+)
 
-VALID_PROTOCOLS = frozenset({"tcp", "udp", "sctp"})
+VALID_PROTOCOLS = {"tcp", "udp", "sctp"}
+MAX_PORT = 65535
 
-# ${VAR}, ${VAR:-default}, ${VAR-default}, ${VAR:?err}, ${VAR?err}, $VAR
-_INTERP_RE = re.compile(
-    r"\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?P<op>:?[-?])?(?P<arg>[^}]*)\}"
+_INTERPOLATION_RE = re.compile(
+    r"\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)(?:(?P<op>:?[-?])(?P<default>[^}]*))?\}"
     r"|(?P<bare>[A-Za-z_][A-Za-z0-9_]*)|(?P<escaped>\$))"
 )
 
 
+class PortSpecError(ValueError):
+    """Raised when a compose port specification cannot be understood."""
+
+
 @dataclass(frozen=True)
-class PortBinding:
-    """A single published host port parsed from a compose spec."""
+class PublishedPort:
+    """A single published host port extracted from a compose spec."""
 
     host_port: int
+    container_port: Optional[int]
     protocol: str = "tcp"
-    host_ip: str | None = None
-    container_port: int | None = None
+    host_ip: Optional[str] = None
 
 
 def interpolate(value: str, env: Mapping[str, str]) -> str:
-    """Expand compose-style variable references in ``value``."""
+    """Resolve Compose-style ``$VAR`` / ``${VAR:-default}`` references."""
 
-    def _sub(match: re.Match[str]) -> str:
+    def _replace(match: re.Match[str]) -> str:
         if match.group("escaped"):
             return "$"
         name = match.group("braced") or match.group("bare")
         op = match.group("op")
-        arg = match.group("arg") or ""
+        default = match.group("default") or ""
         current = env.get(name)
-        if op is None:
+        if op == ":-":
+            return current if current else default
+        if op == "-":
+            return current if current is not None else default
+        if op in (":?", "?"):
+            missing = current is None or (op == ":?" and not current)
+            if missing:
+                raise PortSpecError(
+                    f"required variable {name!r} is not set"
+                    + (f": {default}" if default else "")
+                )
             return current or ""
-        unset_or_empty = op.startswith(":")
-        missing = current is None or (unset_or_empty and current == "")
-        if op.endswith("-"):
-            return arg if missing else current  # type: ignore[return-value]
-        if missing:
-            raise ScanError(f"required variable {name!r} is not set: {arg}")
-        return current  # type: ignore[return-value]
+        return current or ""
 
-    return _INTERP_RE.sub(_sub, value)
+    return _INTERPOLATION_RE.sub(_replace, value)
 
 
-def _parse_range(text: str) -> tuple[int, int]:
+def _parse_port_range(text: str, spec: str) -> list[int]:
     text = text.strip()
+    if not text:
+        return []
     if "-" in text:
-        lo_s, hi_s = text.split("-", 1)
-        lo, hi = int(lo_s), int(hi_s)
-    else:
-        lo = hi = int(text)
-    if not (0 < lo <= hi <= 65535):
-        raise ValueError(f"invalid port range {text!r}")
-    return lo, hi
+        start_s, _, end_s = text.partition("-")
+        start, end = _to_port(start_s, spec), _to_port(end_s, spec)
+        if end < start:
+            raise PortSpecError(f"descending port range in {spec!r}")
+        return list(range(start, end + 1))
+    return [_to_port(text, spec)]
 
 
-def _split_host_ip(spec: str) -> tuple[str | None, str]:
-    """Strip a leading bind address, handling bracketed IPv6."""
-    if spec.startswith("["):
-        end = spec.find("]")
-        if end == -1 or spec[end + 1 : end + 2] != ":":
-            raise ValueError(f"malformed IPv6 port spec {spec!r}")
-        return spec[1:end], spec[end + 2 :]
-    parts = spec.split(":")
+def _to_port(text: str, spec: str) -> int:
+    try:
+        port = int(text.strip())
+    except ValueError as exc:
+        raise PortSpecError(f"invalid port {text!r} in {spec!r}") from exc
+    if not 1 <= port <= MAX_PORT:
+        raise PortSpecError(f"port {port} out of range in {spec!r}")
+    return port
+
+
+def _split_protocol(spec: str) -> tuple[str, str]:
+    if "/" in spec:
+        body, _, proto = spec.rpartition("/")
+        proto = proto.strip().lower()
+        if proto not in VALID_PROTOCOLS:
+            raise PortSpecError(f"unknown protocol {proto!r} in {spec!r}")
+        return body, proto
+    return spec, "tcp"
+
+
+def _split_short_syntax(body: str, spec: str) -> tuple[Optional[str], str, str]:
+    """Return ``(host_ip, host_part, container_part)`` for a short spec."""
+    if body.startswith("["):
+        closing = body.find("]")
+        if closing == -1 or body[closing + 1 : closing + 2] != ":":
+            raise PortSpecError(f"malformed IPv6 binding in {spec!r}")
+        host_ip = body[1:closing]
+        rest = body[closing + 2 :]
+        host_part, sep, container_part = rest.partition(":")
+        if not sep:
+            raise PortSpecError(f"missing container port in {spec!r}")
+        return host_ip, host_part, container_part
+
+    parts = body.split(":")
+    if len(parts) == 1:
+        return None, "", parts[0]
+    if len(parts) == 2:
+        return None, parts[0], parts[1]
     if len(parts) == 3:
-        return parts[0] or None, ":".join(parts[1:])
-    if len(parts) > 3:
-        # Unbracketed IPv6: the last two segments are host and container.
-        return ":".join(parts[:-2]) or None, ":".join(parts[-2:])
-    return None, spec
+        return parts[0] or None, parts[1], parts[2]
+    raise PortSpecError(
+        f"cannot parse {spec!r}; wrap IPv6 addresses in brackets"
+    )
 
 
-def parse_port_spec(spec: Any, env: Mapping[str, str] | None = None) -> list[PortBinding]:
-    """Parse a short- or long-syntax compose port entry into host bindings.
+def parse_port_spec(
+    spec: Any, env: Optional[Mapping[str, str]] = None
+) -> list[PublishedPort]:
+    """Parse a single entry of a service's ``ports`` list.
 
     Returns an empty list when the entry does not publish a fixed host port.
     """
     env = os.environ if env is None else env
 
+    if isinstance(spec, bool):
+        raise PortSpecError(f"invalid port spec {spec!r}")
+    if isinstance(spec, int):
+        # Container-only port: Docker assigns an ephemeral host port.
+        return []
     if isinstance(spec, Mapping):
         return _parse_long_syntax(spec, env)
-    if isinstance(spec, int):
-        # Container-only port; host port is ephemeral.
-        return []
     if not isinstance(spec, str):
-        raise ValueError(f"unsupported port spec type: {type(spec).__name__}")
+        raise PortSpecError(f"unsupported port spec type {type(spec).__name__}")
 
-    text = interpolate(spec.strip(), env)
-    protocol = "tcp"
-    if "/" in text:
-        text, protocol = text.rsplit("/", 1)
-        protocol = protocol.lower()
-        if protocol not in VALID_PROTOCOLS:
-            raise ValueError(f"unknown protocol {protocol!r} in {spec!r}")
-
-    host_ip, rest = _split_host_ip(text)
-    if ":" not in rest:
+    raw = interpolate(spec.strip(), env)
+    if not raw:
         return []
-    host_part, container_part = rest.split(":", 1)
-    if not host_part:
+    body, protocol = _split_protocol(raw)
+    host_ip, host_part, container_part = _split_short_syntax(body, spec)
+
+    host_ports = _parse_port_range(host_part, spec)
+    if not host_ports:
         return []
+    container_ports = _parse_port_range(container_part, spec)
 
-    h_lo, h_hi = _parse_range(host_part)
-    c_lo, c_hi = _parse_range(container_part)
-    host_ports = list(range(h_lo, h_hi + 1))
-    container_ports = list(range(c_lo, c_hi + 1))
-    if len(container_ports) == len(host_ports):
-        pairs = zip(host_ports, container_ports)
-    elif len(container_ports) == 1:
-        pairs = ((hp, c_lo) for hp in host_ports)
-    else:
-        raise ValueError(f"mismatched port ranges in {spec!r}")
+    if len(container_ports) > 1 and len(container_ports) != len(host_ports):
+        raise PortSpecError(f"host and container ranges differ in size in {spec!r}")
 
-    return [PortBinding(hp, protocol, host_ip, cp) for hp, cp in pairs]
+    results = []
+    for idx, host_port in enumerate(host_ports):
+        if len(container_ports) == 1:
+            container = container_ports[0]
+        elif container_ports:
+            container = container_ports[idx]
+        else:
+            container = None
+        results.append(
+            PublishedPort(
+                host_port=host_port,
+                container_port=container,
+                protocol=protocol,
+                host_ip=host_ip,
+            )
+        )
+    return results
 
 
-def _parse_long_syntax(spec: Mapping[str, Any], env: Mapping[str, str]) -> list[PortBinding]:
+def _parse_long_syntax(
+    spec: Mapping[str, Any], env: Mapping[str, str]
+) -> list[PublishedPort]:
     published = spec.get("published")
-    if published in (None, ""):
+    if published is None or published == "":
         return []
-    published = interpolate(str(published), env)
-    if not published:
-        return []
-    protocol = str(spec.get("protocol", "tcp")).lower()
-    if protocol not in VALID_PROTOCOLS:
-        raise ValueError(f"unknown protocol {protocol!r}")
-    host_ip = spec.get("host_ip")
-    if host_ip is not None:
-        host_ip = interpolate(str(host_ip), env).strip("[]") or None
+    published_text = interpolate(str(published), env)
+    host_ports = _parse_port_range(published_text, str(dict(spec)))
+
     target = spec.get("target")
-    target_port = int(interpolate(str(target), env)) if target is not None else None
-    lo, hi = _parse_range(published)
-    return [PortBinding(p, protocol, host_ip, target_port) for p in range(lo, hi + 1)]
+    container = (
+        _to_port(interpolate(str(target), env), str(dict(spec)))
+        if target is not None
+        else None
+    )
+
+    protocol = str(spec.get("protocol") or "tcp").lower()
+    if protocol not in VALID_PROTOCOLS:
+        raise PortSpecError(f"unknown protocol {protocol!r}")
+
+    host_ip = spec.get("host_ip") or None
+    if isinstance(host_ip, str):
+        host_ip = interpolate(host_ip, env).strip("[]") or None
+
+    return [
+        PublishedPort(
+            host_port=port,
+            container_port=container,
+            protocol=protocol,
+            host_ip=host_ip,
+        )
+        for port in host_ports
+    ]
 
 
 class ComposeScanner(BaseScanner):
-    """Extract declared host ports from docker-compose YAML files."""
+    """Extract declared host ports from docker-compose files."""
 
     name = "compose"
-    patterns = (
-        "docker-compose.yml",
-        "docker-compose.yaml",
-        "docker-compose.*.yml",
-        "docker-compose.*.yaml",
-        "compose.yml",
-        "compose.yaml",
-    )
+    patterns = COMPOSE_FILENAMES
 
-    def scan(self, path: Path, env: Mapping[str, str] | None = None) -> list[DeclaredPort]:
-        return list(self._iter_ports(path, env))
+    def __init__(self, env: Optional[Mapping[str, str]] = None) -> None:
+        self.env = env
 
-    def _iter_ports(self, path: Path, env: Mapping[str, str] | None) -> Iterator[DeclaredPort]:
+    def scan(self, path: Path) -> list[DeclaredPort]:
+        return list(self._iter_ports(Path(path)))
+
+    def _iter_ports(self, path: Path) -> Iterator[DeclaredPort]:
         try:
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        except (OSError, yaml.YAMLError) as exc:
-            raise ScanError(f"could not read {path}: {exc}") from exc
+            document = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        except yaml.YAMLError as exc:
+            raise PortSpecError(f"{path}: invalid YAML ({exc})") from exc
 
-        services = data.get("services") if isinstance(data, Mapping) else None
+        if not isinstance(document, Mapping):
+            return
+        services = document.get("services") or {}
         if not isinstance(services, Mapping):
             return
 
@@ -192,17 +259,17 @@ class ComposeScanner(BaseScanner):
                 continue
             for entry in service.get("ports") or []:
                 try:
-                    bindings = parse_port_spec(entry, env)
-                except ValueError as exc:
-                    raise ScanError(
-                        f"{path}: service {service_name!r} has invalid port {entry!r}: {exc}"
+                    published = parse_port_spec(entry, self.env)
+                except PortSpecError as exc:
+                    raise PortSpecError(
+                        f"{path}: service {service_name!r}: {exc}"
                     ) from exc
-                for binding in bindings:
+                for item in published:
                     yield DeclaredPort(
-                        port=binding.host_port,
-                        protocol=binding.protocol,
-                        host_ip=binding.host_ip,
-                        source=str(path),
+                        port=item.host_port,
+                        protocol=item.protocol,
+                        host_ip=item.host_ip,
                         service=str(service_name),
-                        kind=self.name,
+                        source=path,
+                        origin=self.name,
                     )
