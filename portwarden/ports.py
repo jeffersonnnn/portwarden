@@ -1,94 +1,99 @@
-"""Shared primitives for working with TCP/UDP port numbers and ranges.
+"""Shared helpers for parsing and validating port numbers.
 
-These helpers were previously duplicated (in slightly different forms)
-across the remap allocator and the registry. Centralising them keeps
-validation and range semantics consistent: every range is inclusive on
-both ends and always lies within the valid port space.
+Scanners used to carry their own regexes and bounds checks, which drifted
+apart over time (the Procfile scanner accepted port 0, the env scanner did
+not). Everything that turns text into a port number goes through here.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Iterable, Iterator, List
+import re
+from typing import Iterator, Optional, Tuple, Union
 
 MIN_PORT = 1
 MAX_PORT = 65535
+PRIVILEGED_MAX = 1023
+EPHEMERAL_START = 49152
 
-# Ports below this are privileged on most Unix systems and are never
-# handed out automatically.
-FIRST_UNPRIVILEGED_PORT = 1024
+# Matches keys such as PORT, WEB_PORT, PORT_HTTP, DB_PORT_5432 but not
+# SUPPORT or EXPORT_DIR.
+_PORT_KEY_RE = re.compile(r"(?:^|_)PORT(?:$|_)", re.IGNORECASE)
 
+# --port 3000, --port=3000, -p 3000, -p3000, :3000 in bind addresses.
+_CLI_PORT_RE = re.compile(
+    r"(?:--port[=\s]+|(?<![\w-])-p\s*|--bind[=\s]+[\w.\-\[\]:]*:|\b(?:0\.0\.0\.0|127\.0\.0\.1|localhost):)(\d{1,5})\b"
+)
 
-def is_valid_port(port: object) -> bool:
-    """Return True if ``port`` is an int within the valid port space."""
-    return isinstance(port, int) and not isinstance(port, bool) and MIN_PORT <= port <= MAX_PORT
+# ${PORT:-5000} / ${PORT-5000}
+_ENV_DEFAULT_RE = re.compile(r"\$\{(\w*PORT\w*):?-(\d{1,5})\}", re.IGNORECASE)
 
-
-@dataclass(frozen=True, order=True)
-class PortRange:
-    """An inclusive range of ports, e.g. ``PortRange(8000, 8099)``."""
-
-    start: int
-    end: int
-
-    def __post_init__(self) -> None:
-        if not is_valid_port(self.start) or not is_valid_port(self.end):
-            raise ValueError(f"port range out of bounds: {self.start}-{self.end}")
-        if self.start > self.end:
-            raise ValueError(f"port range start exceeds end: {self.start}-{self.end}")
-
-    @classmethod
-    def single(cls, port: int) -> "PortRange":
-        return cls(port, port)
-
-    @classmethod
-    def parse(cls, text: str) -> "PortRange":
-        """Parse ``"8000-8099"`` or ``"8080"`` into a range."""
-        raw = text.strip()
-        if not raw:
-            raise ValueError("empty port range")
-        if "-" in raw:
-            left, _, right = raw.partition("-")
-            try:
-                return cls(int(left.strip()), int(right.strip()))
-            except ValueError as exc:
-                raise ValueError(f"invalid port range: {text!r}") from exc
-        try:
-            return cls.single(int(raw))
-        except ValueError as exc:
-            raise ValueError(f"invalid port: {text!r}") from exc
-
-    def __contains__(self, port: object) -> bool:
-        return isinstance(port, int) and self.start <= port <= self.end
-
-    def __iter__(self) -> Iterator[int]:
-        return iter(range(self.start, self.end + 1))
-
-    def __len__(self) -> int:
-        return self.end - self.start + 1
-
-    def __str__(self) -> str:
-        if self.start == self.end:
-            return str(self.start)
-        return f"{self.start}-{self.end}"
-
-    def overlaps(self, other: "PortRange") -> bool:
-        return self.start <= other.end and other.start <= self.end
-
-    def adjacent_or_overlapping(self, other: "PortRange") -> bool:
-        return self.start <= other.end + 1 and other.start <= self.end + 1
+PortLike = Union[int, str, None]
 
 
-def merge_ranges(ranges: Iterable[PortRange]) -> List[PortRange]:
-    """Collapse overlapping or touching ranges into a sorted minimal list."""
-    merged: List[PortRange] = []
-    for current in sorted(ranges):
-        if merged and merged[-1].adjacent_or_overlapping(current):
-            last = merged[-1]
-            merged[-1] = PortRange(last.start, max(last.end, current.end))
-        else:
-            merged.append(current)
-    return merged
+def is_valid_port(value: int) -> bool:
+    """Return True if *value* is a usable TCP/UDP port number."""
+    return MIN_PORT <= value <= MAX_PORT
 
 
-DEFAULT_REMAP_RANGE = PortRange(20000, 29999)
+def is_privileged(value: int) -> bool:
+    return MIN_PORT <= value <= PRIVILEGED_MAX
+
+
+def coerce_port(value: PortLike) -> Optional[int]:
+    """Convert *value* to a port number, or None if it is not one.
+
+    Accepts ints and strings with optional surrounding whitespace and quotes.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if is_valid_port(value) else None
+    text = str(value).strip().strip("'\"").strip()
+    if not text.isdigit():
+        return None
+    port = int(text)
+    return port if is_valid_port(port) else None
+
+
+def parse_port_range(spec: str) -> Tuple[int, int]:
+    """Parse ``"8000"`` or ``"8000-8010"`` into an inclusive (start, end).
+
+    Raises ValueError on malformed or out-of-bounds input.
+    """
+    text = spec.strip()
+    if "-" in text:
+        start_s, _, end_s = text.partition("-")
+    else:
+        start_s = end_s = text
+    start = coerce_port(start_s)
+    end = coerce_port(end_s)
+    if start is None or end is None:
+        raise ValueError(f"invalid port range: {spec!r}")
+    if start > end:
+        raise ValueError(f"port range start exceeds end: {spec!r}")
+    return start, end
+
+
+def is_port_key(key: str) -> bool:
+    """Return True if an environment variable name looks like a port setting."""
+    return bool(_PORT_KEY_RE.search(key.strip()))
+
+
+def find_cli_ports(command: str) -> Iterator[Tuple[int, int]]:
+    """Yield ``(port, offset)`` for each literal port found in a command line.
+
+    Looks at explicit flags, bind addresses and ``${PORT:-N}`` defaults.
+    Duplicate ports are reported once, at their first offset.
+    """
+    seen = set()
+    matches = []
+    for match in _CLI_PORT_RE.finditer(command):
+        matches.append((match.start(1), match.group(1)))
+    for match in _ENV_DEFAULT_RE.finditer(command):
+        matches.append((match.start(2), match.group(2)))
+    for offset, raw in sorted(matches):
+        port = coerce_port(raw)
+        if port is None or port in seen:
+            continue
+        seen.add(port)
+        yield port, offset
