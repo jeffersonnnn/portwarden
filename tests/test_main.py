@@ -1,58 +1,82 @@
-from __future__ import annotations
-
 import pytest
 
-from portwarden import __main__ as entry
-from portwarden import cli
+from portwarden import __main__ as entry_mod
+from portwarden.__main__ import (
+    EXIT_FAILURE,
+    EXIT_INTERRUPTED,
+    EXIT_OK,
+    normalize_exit,
+    run,
+)
 
 
-def test_returns_zero_when_main_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "main", lambda *a, **k: None)
-    assert entry.run() == 0
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, EXIT_OK),
+        (0, EXIT_OK),
+        (2, 2),
+        (False, EXIT_OK),
+        (True, EXIT_FAILURE),
+        (object(), EXIT_FAILURE),
+    ],
+)
+def test_normalize_exit(value, expected):
+    assert normalize_exit(value) == expected
 
 
-def test_passes_through_integer_status(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(cli, "main", lambda *a, **k: 2)
-    assert entry.run() == 2
+def test_normalize_exit_string_writes_message(capsys):
+    assert normalize_exit("boom") == EXIT_FAILURE
+    assert "boom" in capsys.readouterr().err
 
 
-def test_keyboard_interrupt_exits_130(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def boom(*a, **k):
+def test_run_passes_argv_and_returns_code():
+    seen = {}
+
+    def entry(argv):
+        seen["argv"] = argv
+        return 3
+
+    assert run(["check"], entry=entry) == 3
+    assert seen["argv"] == ["check"]
+
+
+def test_run_honours_system_exit():
+    def entry(argv):
+        raise SystemExit(2)
+
+    assert run([], entry=entry) == 2
+
+
+def test_run_system_exit_none_is_success():
+    def entry(argv):
+        raise SystemExit()
+
+    assert run([], entry=entry) == EXIT_OK
+
+
+def test_run_keyboard_interrupt(capsys):
+    def entry(argv):
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(cli, "main", boom)
-    assert entry.run() == entry.EXIT_INTERRUPTED
-    err = capsys.readouterr().err
-    assert "interrupted" in err
-    assert "Traceback" not in err
+    assert run([], entry=entry) == EXIT_INTERRUPTED
+    assert "interrupted" in capsys.readouterr().err
 
 
-def test_broken_pipe_is_silent(monkeypatch: pytest.MonkeyPatch) -> None:
-    def boom(*a, **k):
+def test_run_broken_pipe_is_quiet(monkeypatch):
+    calls = []
+    monkeypatch.setattr(entry_mod, "_silence_stdout", lambda: calls.append(True))
+
+    def entry(argv):
         raise BrokenPipeError
 
-    monkeypatch.setattr(cli, "main", boom)
-    monkeypatch.setattr(entry, "_silence_stdout", lambda: None)
-    assert entry.run() == entry.EXIT_BROKEN_PIPE
+    assert run([], entry=entry) == EXIT_OK
+    assert calls == [True]
 
 
-@pytest.mark.parametrize("code, expected", [(None, 0), (0, 0), (3, 3)])
-def test_system_exit_codes(monkeypatch: pytest.MonkeyPatch, code, expected) -> None:
-    def boom(*a, **k):
-        raise SystemExit(code)
+def test_run_does_not_swallow_unexpected_errors():
+    def entry(argv):
+        raise RuntimeError("bug")
 
-    monkeypatch.setattr(cli, "main", boom)
-    assert entry.run() == expected
-
-
-def test_system_exit_with_message(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def boom(*a, **k):
-        raise SystemExit("port 5432 is taken")
-
-    monkeypatch.setattr(cli, "main", boom)
-    assert entry.run() == 1
-    assert "port 5432 is taken" in capsys.readouterr().err
+    with pytest.raises(RuntimeError):
+        run([], entry=entry)
